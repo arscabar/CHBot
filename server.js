@@ -1140,9 +1140,12 @@ const server = http.createServer(async (req, res) => {
             }
           }
         }
-        const pathMatches = String(out.stdout || '').match(/[A-Za-z]:\\[^\s"'`<>|]+\.(?:png|jpe?g|webp|gif)/gi) || [];
-        for (const p of pathMatches.slice(0, 4)) {
+        const pathMatches = String(out.stdout || '').match(/(?:~|[A-Za-z]:)[\\/][^\s"'`<>|]+\.(?:png|jpe?g|webp|gif)/gi) || [];
+        for (const rawP of pathMatches.slice(0, 4)) {
           try {
+            const p = rawP.startsWith('~')
+              ? path.join(require('node:os').homedir(), rawP.slice(1).replace(/^[\\/]+/, ''))
+              : rawP;
             if (!fs.existsSync(p) || !fs.statSync(p).isFile()) continue;
             const base = path.basename(p);
             const dest = path.join(outputsDir, base);
