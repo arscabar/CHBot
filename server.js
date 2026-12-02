@@ -564,22 +564,69 @@ function buildEffortAndModelArgs(chosen, effort, model) {
   return args;
 }
 
-function spawnWithStdin(cmd, args, opts, stdinText, timeoutMs, signal) {
+function extractProgressFromLine(chosen, line) {
+  const t = String(line || '').trim();
+  if (!t.startsWith('{')) return '';
+  try {
+    const ev = JSON.parse(t);
+    if (chosen === 'codex') {
+      if (ev.type === 'thread.started') return '🔗 Codex 세션 시작됨';
+      if ((ev.type === 'item.started' || ev.type === 'item.completed') && ev.item?.type === 'command_execution') {
+        const cmd = String(ev.item.command || '').replace(/\s+/g, ' ').slice(0, 60);
+        return cmd ? `🔧 명령 실행: ${cmd}` : '🔧 명령 실행 중';
+      }
+      if (ev.type === 'item.completed' && ev.item?.type === 'agent_message') return '✍ 응답 정리 중...';
+      return '';
+    }
+    if (ev.type === 'system' && ev.subtype === 'init') return `🔗 ${chosen} 세션 연결됨`;
+    if (ev.type === 'assistant' && Array.isArray(ev.message?.content)) {
+      for (const b of ev.message.content) {
+        if (b?.type === 'tool_use') {
+          const inp = b.input?.command || b.input?.url || b.input?.file_path || b.input?.path || '';
+          const summary = String(inp).replace(/\s+/g, ' ').slice(0, 60);
+          return summary ? `🔧 ${b.name}: ${summary}` : `🔧 도구 실행: ${b.name}`;
+        }
+        if (b?.type === 'text' && String(b.text || '').trim()) return '✍ 응답 작성 중...';
+      }
+    }
+    if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use') {
+      return `🔧 도구 실행: ${ev.content_block.name || 'tool'}`;
+    }
+    if (ev.type === 'tool_use') {
+      const name = ev.tool_name || ev.name || 'tool';
+      return `🔧 도구 실행: ${name}`;
+    }
+    if (ev.type === 'result') return '✓ 결과 수신 완료';
+  } catch {}
+  return '';
+}
+
+function spawnWithStdin(cmd, args, opts, stdinText, timeoutMs, signal, onLine) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { ...opts, stdio: ['pipe', 'pipe', 'pipe'] });
     const untrack = trackChild(child, signal);
     let stdout = '';
     let stderr = '';
+    let lineBuf = '';
     const timer = setTimeout(() => {
       if (child.pid) killPidTree(child.pid).catch(() => {});
       reject(new Error(`실행 시간 초과 (${timeoutMs}ms)`));
     }, timeoutMs);
-    child.stdout.setEncoding('utf8').on('data', (d) => { stdout += d; });
+    child.stdout.setEncoding('utf8').on('data', (d) => {
+      stdout += d;
+      if (typeof onLine === 'function') {
+        lineBuf += d;
+        const parts = lineBuf.split(/\r?\n/);
+        lineBuf = parts.pop() || '';
+        for (const l of parts) if (l.trim()) onLine(l);
+      }
+    });
     child.stderr.setEncoding('utf8').on('data', (d) => { stderr += d; });
     child.on('error', (err) => { untrack(); clearTimeout(timer); reject(err); });
     child.on('close', (code) => {
       untrack();
       clearTimeout(timer);
+      if (typeof onLine === 'function' && lineBuf.trim()) onLine(lineBuf);
       if (signal?.aborted) return reject(new Error('요청이 중단되어 실행을 종료했습니다.'));
       if (code === 0) resolve({ stdout: stdout.trim(), stderr: stderr.trim() });
       else {
@@ -592,29 +639,51 @@ function spawnWithStdin(cmd, args, opts, stdinText, timeoutMs, signal) {
   });
 }
 
-async function runCliWithSafePrompt(bin, extraArgs, fullPrompt, execOpts, timeout, signal) {
-  const execTracked = (args) => new Promise((resolve, reject) => {
-    const child = execFile(bin, args, { ...execOpts, timeout, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
-      untrack();
-      if (signal?.aborted) return reject(new Error('요청이 중단되어 실행을 종료했습니다.'));
-      if (err) {
-        if (err.killed && child.pid) killPidTree(child.pid).catch(() => {});
-        return reject(err);
-      }
-      resolve({ stdout: String(stdout || '').trim(), stderr: String(stderr || '').trim() });
-    });
+async function runCliWithSafePrompt(bin, extraArgs, fullPrompt, execOpts, timeout, signal, onLine) {
+  const spawnStream = (args) => new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { ...execOpts, stdio: ['ignore', 'pipe', 'pipe'] });
     const untrack = trackChild(child, signal);
+    let stdout = '';
+    let stderr = '';
+    let lineBuf = '';
+    const timer = setTimeout(() => {
+      if (child.pid) killPidTree(child.pid).catch(() => {});
+      reject(new Error(`실행 시간 초과 (${timeout}ms)`));
+    }, timeout);
+    child.stdout.setEncoding('utf8').on('data', (d) => {
+      stdout += d;
+      if (typeof onLine === 'function') {
+        lineBuf += d;
+        const parts = lineBuf.split(/\r?\n/);
+        lineBuf = parts.pop() || '';
+        for (const l of parts) if (l.trim()) onLine(l);
+      }
+    });
+    child.stderr.setEncoding('utf8').on('data', (d) => { stderr += d; });
+    child.on('error', (err) => { untrack(); clearTimeout(timer); reject(err); });
+    child.on('close', (code) => {
+      untrack();
+      clearTimeout(timer);
+      if (typeof onLine === 'function' && lineBuf.trim()) onLine(lineBuf);
+      if (signal?.aborted) return reject(new Error('요청이 중단되어 실행을 종료했습니다.'));
+      if (code === 0) resolve({ stdout: stdout.trim(), stderr: stderr.trim() });
+      else {
+        const err = new Error(stderr.trim() || `프로세스 종료 (${code})`);
+        err.stderr = stderr.trim();
+        reject(err);
+      }
+    });
   });
 
   if (fullPrompt.length <= 20000) {
-    return await execTracked([...extraArgs, '-p', fullPrompt]);
+    return await spawnStream([...extraArgs, '-p', fullPrompt]);
   }
   fs.mkdirSync(root, { recursive: true });
   const ctxFile = path.join(root, `_prompt_ctx_${Date.now()}_${process.pid}.txt`);
   fs.writeFileSync(ctxFile, fullPrompt, 'utf8');
   try {
     const shortPrompt = `다음 파일의 전체 요청과 컨텍스트를 읽고 처리해 주세요: ${ctxFile}`;
-    return await execTracked([...extraArgs, '-p', shortPrompt]);
+    return await spawnStream([...extraArgs, '-p', shortPrompt]);
   } finally {
     fs.rmSync(ctxFile, { force: true });
   }
@@ -758,19 +827,27 @@ async function runSingleEngine(env, chosen, opts, accountCandidate) {
     ? String(opts.cliSessionId)
     : '';
 
+  const onLine = typeof opts.onProgress === 'function'
+    ? (line) => {
+        const msg = extractProgressFromLine(chosen, line);
+        if (msg) opts.onProgress(msg);
+      }
+    : null;
+
   if (chosen === 'claude') {
     const bin = env.engines?.claude?.bin;
     if (!bin) throw new Error('Claude CLI가 설치되어 있지 않습니다.');
     const childEnv = { ...buildClawEnv(env), ...accInfo.env };
     delete childEnv.CLAUDECODE;
-    const claudeArgs = [...extraArgs, '--permission-mode', 'bypassPermissions', '--output-format', 'json', ...(resumeId ? ['--resume', resumeId] : [])];
+    const claudeArgs = [...extraArgs, '--permission-mode', 'bypassPermissions', '--output-format', 'stream-json', '--verbose', ...(resumeId ? ['--resume', resumeId] : [])];
     const out = await runCliWithSafePrompt(
       bin,
       claudeArgs,
       opts.fullPrompt,
       { cwd: root, env: childEnv, windowsHide: true },
       timeout,
-      opts.signal
+      opts.signal,
+      onLine
     );
     const parsed = parseCliJsonResult('claude', out.stdout);
     return { engineUsed: 'claude', accountUsed: accInfo.label, stdout: parsed.text, stderr: out.stderr, cliSessionId: parsed.cliSessionId || resumeId };
@@ -779,14 +856,15 @@ async function runSingleEngine(env, chosen, opts, accountCandidate) {
   if (chosen === 'agy') {
     const bin = env.engines?.agy?.bin;
     if (!bin) throw new Error('Antigravity(agy) CLI가 설치되어 있지 않습니다.');
-    const agyArgs = [...extraArgs, '--mode', 'auto', '--dangerously-skip-permissions', '--output-format', 'json', ...(resumeId ? ['--resume', resumeId] : [])];
+    const agyArgs = [...extraArgs, '--mode', 'auto', '--dangerously-skip-permissions', '--output-format', 'stream-json', ...(resumeId ? ['--resume', resumeId] : [])];
     const out = await runCliWithSafePrompt(
       bin,
       agyArgs,
       opts.fullPrompt,
       { cwd: root, env: buildClawEnv(env), windowsHide: true },
       timeout,
-      opts.signal
+      opts.signal,
+      onLine
     );
     const parsed = parseCliJsonResult('agy', out.stdout);
     return { engineUsed: 'agy', accountUsed: 'this PC', stdout: parsed.text, stderr: out.stderr, cliSessionId: parsed.cliSessionId || resumeId };
@@ -813,7 +891,8 @@ async function runSingleEngine(env, chosen, opts, accountCandidate) {
       },
       opts.fullPrompt,
       timeout,
-      opts.signal
+      opts.signal,
+      onLine
     );
     const parsed = parseCliJsonResult('codex', stdout);
     return {
@@ -1070,109 +1149,145 @@ const server = http.createServer(async (req, res) => {
         return json(res, 400, { error: `지원하지 않는 CLI 엔진입니다: ${engineReq}` }, req);
       }
       const runStartedAt = Date.now();
-      const env = await checkEnvironment();
-      const autoHubData = await autoFetchHubContextForPrompt(prompt);
-      const widgetCtx = body.widgetContext ? String(body.widgetContext).slice(0, 6000) : '';
-      const ctxParts = [widgetCtx, autoHubData].filter(Boolean);
-      const effectivePrompt = ctxParts.length ? `${ctxParts.join('\n\n')}\n\n[사용자 요청]\n${prompt}` : prompt;
-      const reqCliSid = String(body.cliSessionId || '').trim();
-      const reqCliEng = String(body.cliSessionEngine || '').trim().toLowerCase();
-      const canResume = Boolean(reqCliSid && reqCliEng && (engineReq === 'auto' || engineReq === reqCliEng));
-      let out;
-      let resumed = false;
-      const reqAbort = new AbortController();
-      req.on('close', () => {
-        if (!res.writableEnded) reqAbort.abort();
-      });
-      if (canResume) {
-        const resumePrompt = buildPromptWithContext(effectivePrompt, body.files, body.data, [], '');
-        try {
+      const wantStream = body.stream === true;
+      const headers = { 'content-type': 'application/x-ndjson; charset=utf-8', 'cache-control': 'no-store' };
+      const reqOrigin = req?.headers?.origin;
+      if (reqOrigin && isAllowedOrigin(reqOrigin)) {
+        headers['access-control-allow-origin'] = reqOrigin;
+        headers['vary'] = 'Origin';
+      }
+      if (wantStream) res.writeHead(200, headers);
+      const emit = (obj) => {
+        if (!wantStream || res.writableEnded) return;
+        try { res.write(`${JSON.stringify(obj)}\n`); } catch {}
+      };
+      const emitStep = (step) => emit({ type: 'progress', step, at: Date.now() - runStartedAt });
+
+      try {
+        emitStep('환경 및 OpenClaw 설정 확인 중...');
+        const env = await checkEnvironment();
+        emitStep('Hub 데이터(메일·날씨·일정) 확인 중...');
+        const autoHubData = await autoFetchHubContextForPrompt(prompt);
+        const widgetCtx = body.widgetContext ? String(body.widgetContext).slice(0, 6000) : '';
+        const ctxParts = [widgetCtx, autoHubData].filter(Boolean);
+        const effectivePrompt = ctxParts.length ? `${ctxParts.join('\n\n')}\n\n[사용자 요청]\n${prompt}` : prompt;
+        const reqCliSid = String(body.cliSessionId || '').trim();
+        const reqCliEng = String(body.cliSessionEngine || '').trim().toLowerCase();
+        const canResume = Boolean(reqCliSid && reqCliEng && (engineReq === 'auto' || engineReq === reqCliEng));
+        let out;
+        let resumed = false;
+        const reqAbort = new AbortController();
+        req.on('close', () => {
+          if (!res.writableEnded) reqAbort.abort();
+        });
+        if (canResume) {
+          emitStep(`기존 세션 이어서 실행 중 (${reqCliEng})...`);
+          const resumePrompt = buildPromptWithContext(effectivePrompt, body.files, body.data, [], '');
+          try {
+            out = await runEngine(env, {
+              engine: reqCliEng,
+              accountId: body.accountId || process.env.OPENCLAW_DEFAULT_ACCOUNT || 'auto',
+              effort: body.effort || '',
+              model: body.model || '',
+              fullPrompt: resumePrompt,
+              sessionId: rawSession,
+              cliSessionId: reqCliSid,
+              cliSessionEngine: reqCliEng,
+              timeoutMs: body.timeoutMs,
+              signal: reqAbort.signal,
+              onProgress: emitStep,
+            });
+            resumed = true;
+          } catch (e) {
+            if (reqAbort.signal.aborted) throw e;
+            out = null;
+          }
+        }
+        if (!out) {
+          emitStep(`새 세션 시작 (${engineReq}) · 컨텍스트 준비 중...`);
+          let assistantPreface = await loadOpenClawPersonaAndHubContext(env);
+          if (body.memoryContext && !assistantPreface.includes('[Hub 비서 메모리]')) {
+            assistantPreface = `${assistantPreface}\n\n[Hub 비서 메모리]\n${String(body.memoryContext).slice(0, 4000)}`;
+          }
+          const fullPrompt = buildPromptWithContext(effectivePrompt, body.files, body.data, body.history, assistantPreface);
           out = await runEngine(env, {
-            engine: reqCliEng,
+            engine: engineReq,
             accountId: body.accountId || process.env.OPENCLAW_DEFAULT_ACCOUNT || 'auto',
             effort: body.effort || '',
             model: body.model || '',
-            fullPrompt: resumePrompt,
+            fullPrompt,
             sessionId: rawSession,
-            cliSessionId: reqCliSid,
-            cliSessionEngine: reqCliEng,
             timeoutMs: body.timeoutMs,
             signal: reqAbort.signal,
+            onProgress: emitStep,
           });
-          resumed = true;
-        } catch (e) {
-          if (reqAbort.signal.aborted) throw e;
-          out = null;
         }
-      }
-      if (!out) {
-        let assistantPreface = await loadOpenClawPersonaAndHubContext(env);
-        if (body.memoryContext && !assistantPreface.includes('[Hub 비서 메모리]')) {
-          assistantPreface = `${assistantPreface}\n\n[Hub 비서 메모리]\n${String(body.memoryContext).slice(0, 4000)}`;
+        emitStep('산출물 및 이미지 정리 중...');
+        let saved = null;
+        if (body.saveOutput !== false && (out.stdout || out.stderr)) {
+          saved = await saveRunOutput(out.stdout || out.stderr, body.outputName, rawSession);
         }
-        const fullPrompt = buildPromptWithContext(effectivePrompt, body.files, body.data, body.history, assistantPreface);
-        out = await runEngine(env, {
-          engine: engineReq,
-          accountId: body.accountId || process.env.OPENCLAW_DEFAULT_ACCOUNT || 'auto',
-          effort: body.effort || '',
-          model: body.model || '',
-          fullPrompt,
-          sessionId: rawSession,
-          timeoutMs: body.timeoutMs,
-          signal: reqAbort.signal,
-        });
-      }
-      let saved = null;
-      if (body.saveOutput !== false && (out.stdout || out.stderr)) {
-        saved = await saveRunOutput(out.stdout || out.stderr, body.outputName, rawSession);
-      }
-      const images = [];
-      const seenImg = new Set();
-      try {
-        if (fs.existsSync(outputsDir)) {
-          for (const d of fs.readdirSync(outputsDir, { withFileTypes: true })) {
-            if (!d.isFile() || !/\.(png|jpe?g|webp|gif)$/i.test(d.name)) continue;
-            const st = fs.statSync(path.join(outputsDir, d.name));
-            if (st.mtimeMs >= runStartedAt - 1000) {
-              const u = `/api/openclaw/file?name=${encodeURIComponent(d.name)}`;
-              seenImg.add(d.name);
-              images.push(u);
+        const images = [];
+        const seenImg = new Set();
+        try {
+          if (fs.existsSync(outputsDir)) {
+            for (const d of fs.readdirSync(outputsDir, { withFileTypes: true })) {
+              if (!d.isFile() || !/\.(png|jpe?g|webp|gif)$/i.test(d.name)) continue;
+              const st = fs.statSync(path.join(outputsDir, d.name));
+              if (st.mtimeMs >= runStartedAt - 1000) {
+                const u = `/api/openclaw/file?name=${encodeURIComponent(d.name)}`;
+                seenImg.add(d.name);
+                images.push(u);
+              }
             }
           }
+          const pathMatches = String(out.stdout || '').match(/(?:~|[A-Za-z]:)[\\/][^\s"'`<>|]+\.(?:png|jpe?g|webp|gif)/gi) || [];
+          for (const rawP of pathMatches.slice(0, 4)) {
+            try {
+              const p = rawP.startsWith('~')
+                ? path.join(require('node:os').homedir(), rawP.slice(1).replace(/^[\\/]+/, ''))
+                : rawP;
+              if (!fs.existsSync(p) || !fs.statSync(p).isFile()) continue;
+              const base = path.basename(p);
+              const dest = path.join(outputsDir, base);
+              if (path.resolve(p).toLowerCase() !== path.resolve(dest).toLowerCase()) {
+                fs.mkdirSync(outputsDir, { recursive: true });
+                fs.copyFileSync(p, dest);
+              }
+              if (!seenImg.has(base)) {
+                seenImg.add(base);
+                images.push(`/api/openclaw/file?name=${encodeURIComponent(base)}`);
+              }
+            } catch {}
+          }
+        } catch {}
+        const resultPayload = {
+          ok: true,
+          engineUsed: out.engineUsed,
+          accountUsed: out.accountUsed || '',
+          cliSessionId: out.cliSessionId || '',
+          resumed,
+          images,
+          output: out.stdout,
+          stderr: out.stderr,
+          outputFile: saved?.filePath || null,
+          outputName: saved?.fileName || null,
+          artifactRegistered: Boolean(saved?.artifactRegistered),
+        };
+        if (wantStream) {
+          emit({ type: 'result', ...resultPayload });
+          res.end();
+          return;
         }
-        const pathMatches = String(out.stdout || '').match(/(?:~|[A-Za-z]:)[\\/][^\s"'`<>|]+\.(?:png|jpe?g|webp|gif)/gi) || [];
-        for (const rawP of pathMatches.slice(0, 4)) {
-          try {
-            const p = rawP.startsWith('~')
-              ? path.join(require('node:os').homedir(), rawP.slice(1).replace(/^[\\/]+/, ''))
-              : rawP;
-            if (!fs.existsSync(p) || !fs.statSync(p).isFile()) continue;
-            const base = path.basename(p);
-            const dest = path.join(outputsDir, base);
-            if (path.resolve(p).toLowerCase() !== path.resolve(dest).toLowerCase()) {
-              fs.mkdirSync(outputsDir, { recursive: true });
-              fs.copyFileSync(p, dest);
-            }
-            if (!seenImg.has(base)) {
-              seenImg.add(base);
-              images.push(`/api/openclaw/file?name=${encodeURIComponent(base)}`);
-            }
-          } catch {}
+        return json(res, 200, resultPayload, req);
+      } catch (runErr) {
+        if (wantStream) {
+          emit({ type: 'error', error: runErr.message || '실행 실패' });
+          if (!res.writableEnded) res.end();
+          return;
         }
-      } catch {}
-      return json(res, 200, {
-        ok: true,
-        engineUsed: out.engineUsed,
-        accountUsed: out.accountUsed || '',
-        cliSessionId: out.cliSessionId || '',
-        resumed,
-        images,
-        output: out.stdout,
-        stderr: out.stderr,
-        outputFile: saved?.filePath || null,
-        outputName: saved?.fileName || null,
-        artifactRegistered: Boolean(saved?.artifactRegistered),
-      });
+        throw runErr;
+      }
     }
 
     if (req.method === 'GET') {
