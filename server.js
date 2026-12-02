@@ -354,8 +354,8 @@ async function loadOpenClawPersonaAndHubContext(env) {
     `[OpenClaw Gateway & 브라우저 제어]\n` +
     `- Gateway 상태: ${env?.gatewayHealthy ? `실행 중 (${env.gatewayUrl})` : '꺼짐 (브라우저 작업 요청 시 먼저 상단 "GW 시작" 버튼을 눌러달라고 안내하세요)'}\n` +
     `- 브라우저 제어 명령: ${ocBin} browser --port ${env?.gatewayPort || gatewayPort} <하위명령>\n` +
-    `  예시: open <URL> / navigate <URL> / snapshot / click <ref> / fill ... / screenshot --output "${outputsDir}\\shot.png"\n` +
-    `- 스크린샷 이미지를 찍을 때는 반드시 "${outputsDir}" 폴더 안에 .png 파일로 저장하고, 파일 경로를 응답에 포함하세요.`
+    `  예시: open <URL> / navigate <URL> / snapshot / click <ref> / fill ... / screenshot\n` +
+    `- screenshot 명령이 출력한 이미지 파일 경로(.png 등)는 응답 본문에 그대로 적어 주세요(위젯이 자동으로 채팅에 이미지로 표시합니다).`
   );
   sections.push(
     `[CHBot 기능 목록 · 재설정 가이드]\n` +
@@ -779,7 +779,7 @@ async function runSingleEngine(env, chosen, opts, accountCandidate) {
   if (chosen === 'agy') {
     const bin = env.engines?.agy?.bin;
     if (!bin) throw new Error('Antigravity(agy) CLI가 설치되어 있지 않습니다.');
-    const agyArgs = [...extraArgs, '--mode', 'auto', '--output-format', 'json', ...(resumeId ? ['--resume', resumeId] : [])];
+    const agyArgs = [...extraArgs, '--mode', 'auto', '--dangerously-skip-permissions', '--output-format', 'json', ...(resumeId ? ['--resume', resumeId] : [])];
     const out = await runCliWithSafePrompt(
       bin,
       agyArgs,
@@ -1127,15 +1127,34 @@ const server = http.createServer(async (req, res) => {
         saved = await saveRunOutput(out.stdout || out.stderr, body.outputName, rawSession);
       }
       const images = [];
+      const seenImg = new Set();
       try {
         if (fs.existsSync(outputsDir)) {
           for (const d of fs.readdirSync(outputsDir, { withFileTypes: true })) {
             if (!d.isFile() || !/\.(png|jpe?g|webp|gif)$/i.test(d.name)) continue;
             const st = fs.statSync(path.join(outputsDir, d.name));
             if (st.mtimeMs >= runStartedAt - 1000) {
-              images.push(`/api/openclaw/file?name=${encodeURIComponent(d.name)}`);
+              const u = `/api/openclaw/file?name=${encodeURIComponent(d.name)}`;
+              seenImg.add(d.name);
+              images.push(u);
             }
           }
+        }
+        const pathMatches = String(out.stdout || '').match(/[A-Za-z]:\\[^\s"'`<>|]+\.(?:png|jpe?g|webp|gif)/gi) || [];
+        for (const p of pathMatches.slice(0, 4)) {
+          try {
+            if (!fs.existsSync(p) || !fs.statSync(p).isFile()) continue;
+            const base = path.basename(p);
+            const dest = path.join(outputsDir, base);
+            if (path.resolve(p).toLowerCase() !== path.resolve(dest).toLowerCase()) {
+              fs.mkdirSync(outputsDir, { recursive: true });
+              fs.copyFileSync(p, dest);
+            }
+            if (!seenImg.has(base)) {
+              seenImg.add(base);
+              images.push(`/api/openclaw/file?name=${encodeURIComponent(base)}`);
+            }
+          } catch {}
         }
       } catch {}
       return json(res, 200, {
