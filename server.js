@@ -348,6 +348,15 @@ async function loadOpenClawPersonaAndHubContext(env) {
 
   const hubDir = path.dirname(ccdPath);
   const hubPort = Number(process.env.HUB_PORT || 7777);
+  const ocEntry = env?.openclaw?.entry || '';
+  const ocBin = ocEntry ? `"${env.nodeBin}" "${ocEntry}"` : (env?.openclaw?.bin ? `"${env.openclaw.bin}"` : 'openclaw');
+  sections.push(
+    `[OpenClaw Gateway & 브라우저 제어]\n` +
+    `- Gateway 상태: ${env?.gatewayHealthy ? `실행 중 (${env.gatewayUrl})` : '꺼짐 (브라우저 작업 요청 시 먼저 상단 "GW 시작" 버튼을 눌러달라고 안내하세요)'}\n` +
+    `- 브라우저 제어 명령: ${ocBin} browser --port ${env?.gatewayPort || gatewayPort} <하위명령>\n` +
+    `  예시: open <URL> / navigate <URL> / snapshot / click <ref> / fill ... / screenshot --output "${outputsDir}\\shot.png"\n` +
+    `- 스크린샷 이미지를 찍을 때는 반드시 "${outputsDir}" 폴더 안에 .png 파일로 저장하고, 파일 경로를 응답에 포함하세요.`
+  );
   sections.push(
     `[CHBot 기능 목록 · 재설정 가이드]\n` +
     `사용자가 기능 목록이나 설정 상태를 물으면 아래 기능과 현재 연결 상태를 정확히 설명하고, 미설정/오류 항목은 채팅 또는 '⚙ 고급'에서 다시 설정할 수 있게 안내·지원하세요.\n` +
@@ -754,7 +763,7 @@ async function runSingleEngine(env, chosen, opts, accountCandidate) {
     if (!bin) throw new Error('Claude CLI가 설치되어 있지 않습니다.');
     const childEnv = { ...buildClawEnv(env), ...accInfo.env };
     delete childEnv.CLAUDECODE;
-    const claudeArgs = [...extraArgs, '--output-format', 'json', ...(resumeId ? ['--resume', resumeId] : [])];
+    const claudeArgs = [...extraArgs, '--permission-mode', 'bypassPermissions', '--output-format', 'json', ...(resumeId ? ['--resume', resumeId] : [])];
     const out = await runCliWithSafePrompt(
       bin,
       claudeArgs,
@@ -770,7 +779,7 @@ async function runSingleEngine(env, chosen, opts, accountCandidate) {
   if (chosen === 'agy') {
     const bin = env.engines?.agy?.bin;
     if (!bin) throw new Error('Antigravity(agy) CLI가 설치되어 있지 않습니다.');
-    const agyArgs = [...extraArgs, '--output-format', 'json', ...(resumeId ? ['--resume', resumeId] : [])];
+    const agyArgs = [...extraArgs, '--mode', 'auto', '--output-format', 'json', ...(resumeId ? ['--resume', resumeId] : [])];
     const out = await runCliWithSafePrompt(
       bin,
       agyArgs,
@@ -791,8 +800,8 @@ async function runSingleEngine(env, chosen, opts, accountCandidate) {
     const cmd = useNodeEntry ? process.execPath : bin;
     const baseArgs = useNodeEntry ? [jsEntry] : [];
     const codexArgs = resumeId
-      ? [...baseArgs, 'exec', 'resume', '--json', '--skip-git-repo-check', ...extraArgs, resumeId, '-']
-      : [...baseArgs, 'exec', '--json', '--skip-git-repo-check', ...extraArgs, '-'];
+      ? [...baseArgs, 'exec', 'resume', '--full-auto', '--json', '--skip-git-repo-check', ...extraArgs, resumeId, '-']
+      : [...baseArgs, 'exec', '--full-auto', '--json', '--skip-git-repo-check', ...extraArgs, '-'];
     const { stdout, stderr } = await spawnWithStdin(
       cmd,
       codexArgs,
@@ -908,6 +917,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && pathname === '/api/status') {
+      const runStartedAt = Date.now();
       const env = await checkEnvironment();
       const managedPid = gatewayProcess?.pid || readPidFile();
       const managedAlive = isPidAlive(managedPid);
@@ -941,6 +951,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && pathname === '/api/openclaw/skills') {
+      const runStartedAt = Date.now();
       const env = await checkEnvironment();
       if (!env.readyToStart && !env.openclaw.found) {
         return json(res, 400, { error: 'OpenClaw가 준비되지 않았습니다.' });
@@ -1004,6 +1015,22 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, outputs: listOutputs(20) });
     }
 
+    if (req.method === 'GET' && pathname === '/api/openclaw/file') {
+      const rawName = String(urlObj.searchParams.get('name') || '').trim();
+      const name = path.basename(rawName);
+      if (!name) return json(res, 400, { error: 'name이 필요합니다.' });
+      const target = path.join(outputsDir, name);
+      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+        return json(res, 404, { error: '파일을 찾을 수 없습니다.' });
+      }
+      const ext = path.extname(name).toLowerCase();
+      const imgMime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' }[ext];
+      if (!imgMime) return json(res, 400, { error: '지원하지 않는 이미지 형식입니다.' });
+      res.writeHead(200, { 'content-type': imgMime, 'cache-control': 'no-store' });
+      fs.createReadStream(target).pipe(res);
+      return;
+    }
+
     const outMatch = pathname.match(/^\/api\/openclaw\/outputs\/([^/]+)$/);
     if (req.method === 'GET' && outMatch) {
       let decoded = '';
@@ -1042,6 +1069,7 @@ const server = http.createServer(async (req, res) => {
       if (!['auto', 'openclaw', 'claude', 'agy', 'codex'].includes(engineReq)) {
         return json(res, 400, { error: `지원하지 않는 CLI 엔진입니다: ${engineReq}` }, req);
       }
+      const runStartedAt = Date.now();
       const env = await checkEnvironment();
       const autoHubData = await autoFetchHubContextForPrompt(prompt);
       const widgetCtx = body.widgetContext ? String(body.widgetContext).slice(0, 6000) : '';
@@ -1098,12 +1126,25 @@ const server = http.createServer(async (req, res) => {
       if (body.saveOutput !== false && (out.stdout || out.stderr)) {
         saved = await saveRunOutput(out.stdout || out.stderr, body.outputName, rawSession);
       }
+      const images = [];
+      try {
+        if (fs.existsSync(outputsDir)) {
+          for (const d of fs.readdirSync(outputsDir, { withFileTypes: true })) {
+            if (!d.isFile() || !/\.(png|jpe?g|webp|gif)$/i.test(d.name)) continue;
+            const st = fs.statSync(path.join(outputsDir, d.name));
+            if (st.mtimeMs >= runStartedAt - 1000) {
+              images.push(`/api/openclaw/file?name=${encodeURIComponent(d.name)}`);
+            }
+          }
+        }
+      } catch {}
       return json(res, 200, {
         ok: true,
         engineUsed: out.engineUsed,
         accountUsed: out.accountUsed || '',
         cliSessionId: out.cliSessionId || '',
         resumed,
+        images,
         output: out.stdout,
         stderr: out.stderr,
         outputFile: saved?.filePath || null,
