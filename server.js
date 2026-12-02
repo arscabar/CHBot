@@ -38,6 +38,29 @@ const MIME = {
 
 let gatewayProcess = null;
 let installProcess = null;
+const activeChildren = new Set();
+
+function trackChild(child, signal) {
+  if (!child) return () => {};
+  activeChildren.add(child);
+  const onAbort = () => {
+    if (child.pid) killPidTree(child.pid).catch(() => {});
+  };
+  if (signal) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
+  return () => {
+    activeChildren.delete(child);
+    if (signal) signal.removeEventListener('abort', onAbort);
+  };
+}
+
+async function stopActiveChildren() {
+  const list = [...activeChildren];
+  activeChildren.clear();
+  await Promise.allSettled(list.map((c) => (c?.pid ? killPidTree(c.pid) : Promise.resolve())));
+}
 
 const ALLOWED_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i;
 
@@ -532,20 +555,23 @@ function buildEffortAndModelArgs(chosen, effort, model) {
   return args;
 }
 
-function spawnWithStdin(cmd, args, opts, stdinText, timeoutMs) {
+function spawnWithStdin(cmd, args, opts, stdinText, timeoutMs, signal) {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { ...opts, stdio: ['pipe', 'pipe', 'pipe'] });
+    const untrack = trackChild(child, signal);
     let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => {
-      try { child.kill(); } catch {}
+      if (child.pid) killPidTree(child.pid).catch(() => {});
       reject(new Error(`실행 시간 초과 (${timeoutMs}ms)`));
     }, timeoutMs);
     child.stdout.setEncoding('utf8').on('data', (d) => { stdout += d; });
     child.stderr.setEncoding('utf8').on('data', (d) => { stderr += d; });
-    child.on('error', (err) => { clearTimeout(timer); reject(err); });
+    child.on('error', (err) => { untrack(); clearTimeout(timer); reject(err); });
     child.on('close', (code) => {
+      untrack();
       clearTimeout(timer);
+      if (signal?.aborted) return reject(new Error('요청이 중단되어 실행을 종료했습니다.'));
       if (code === 0) resolve({ stdout: stdout.trim(), stderr: stderr.trim() });
       else {
         const err = new Error(stderr.trim() || `프로세스 종료 (${code})`);
@@ -557,24 +583,29 @@ function spawnWithStdin(cmd, args, opts, stdinText, timeoutMs) {
   });
 }
 
-async function runCliWithSafePrompt(bin, extraArgs, fullPrompt, execOpts, timeout) {
-  if (fullPrompt.length <= 20000) {
-    const { stdout, stderr } = await execFileAsync(bin, [...extraArgs, '-p', fullPrompt], {
-      ...execOpts,
-      timeout,
+async function runCliWithSafePrompt(bin, extraArgs, fullPrompt, execOpts, timeout, signal) {
+  const execTracked = (args) => new Promise((resolve, reject) => {
+    const child = execFile(bin, args, { ...execOpts, timeout, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+      untrack();
+      if (signal?.aborted) return reject(new Error('요청이 중단되어 실행을 종료했습니다.'));
+      if (err) {
+        if (err.killed && child.pid) killPidTree(child.pid).catch(() => {});
+        return reject(err);
+      }
+      resolve({ stdout: String(stdout || '').trim(), stderr: String(stderr || '').trim() });
     });
-    return { stdout: String(stdout || '').trim(), stderr: String(stderr || '').trim() };
+    const untrack = trackChild(child, signal);
+  });
+
+  if (fullPrompt.length <= 20000) {
+    return await execTracked([...extraArgs, '-p', fullPrompt]);
   }
   fs.mkdirSync(root, { recursive: true });
   const ctxFile = path.join(root, `_prompt_ctx_${Date.now()}_${process.pid}.txt`);
   fs.writeFileSync(ctxFile, fullPrompt, 'utf8');
   try {
     const shortPrompt = `다음 파일의 전체 요청과 컨텍스트를 읽고 처리해 주세요: ${ctxFile}`;
-    const { stdout, stderr } = await execFileAsync(bin, [...extraArgs, '-p', shortPrompt], {
-      ...execOpts,
-      timeout,
-    });
-    return { stdout: String(stdout || '').trim(), stderr: String(stderr || '').trim() };
+    return await execTracked([...extraArgs, '-p', shortPrompt]);
   } finally {
     fs.rmSync(ctxFile, { force: true });
   }
@@ -729,7 +760,8 @@ async function runSingleEngine(env, chosen, opts, accountCandidate) {
       claudeArgs,
       opts.fullPrompt,
       { cwd: root, env: childEnv, windowsHide: true },
-      timeout
+      timeout,
+      opts.signal
     );
     const parsed = parseCliJsonResult('claude', out.stdout);
     return { engineUsed: 'claude', accountUsed: accInfo.label, stdout: parsed.text, stderr: out.stderr, cliSessionId: parsed.cliSessionId || resumeId };
@@ -744,7 +776,8 @@ async function runSingleEngine(env, chosen, opts, accountCandidate) {
       agyArgs,
       opts.fullPrompt,
       { cwd: root, env: buildClawEnv(env), windowsHide: true },
-      timeout
+      timeout,
+      opts.signal
     );
     const parsed = parseCliJsonResult('agy', out.stdout);
     return { engineUsed: 'agy', accountUsed: 'this PC', stdout: parsed.text, stderr: out.stderr, cliSessionId: parsed.cliSessionId || resumeId };
@@ -770,7 +803,8 @@ async function runSingleEngine(env, chosen, opts, accountCandidate) {
         windowsHide: true,
       },
       opts.fullPrompt,
-      timeout
+      timeout,
+      opts.signal
     );
     const parsed = parseCliJsonResult('codex', stdout);
     return {
@@ -865,6 +899,7 @@ const server = http.createServer(async (req, res) => {
         return json(res, 403, { error: '제어 토큰이 일치하지 않습니다.' });
       }
       json(res, 200, { ok: true });
+      await stopActiveChildren();
       await stopGateway();
       fs.rmSync(controlFile, { force: true });
       server.close(() => process.exit(0));
@@ -1017,6 +1052,10 @@ const server = http.createServer(async (req, res) => {
       const canResume = Boolean(reqCliSid && reqCliEng && (engineReq === 'auto' || engineReq === reqCliEng));
       let out;
       let resumed = false;
+      const reqAbort = new AbortController();
+      req.on('close', () => {
+        if (!res.writableEnded) reqAbort.abort();
+      });
       if (canResume) {
         const resumePrompt = buildPromptWithContext(effectivePrompt, body.files, body.data, [], '');
         try {
@@ -1030,9 +1069,11 @@ const server = http.createServer(async (req, res) => {
             cliSessionId: reqCliSid,
             cliSessionEngine: reqCliEng,
             timeoutMs: body.timeoutMs,
+            signal: reqAbort.signal,
           });
           resumed = true;
-        } catch {
+        } catch (e) {
+          if (reqAbort.signal.aborted) throw e;
           out = null;
         }
       }
@@ -1050,6 +1091,7 @@ const server = http.createServer(async (req, res) => {
           fullPrompt,
           sessionId: rawSession,
           timeoutMs: body.timeoutMs,
+          signal: reqAbort.signal,
         });
       }
       let saved = null;
