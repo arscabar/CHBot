@@ -284,14 +284,30 @@ async function detectBinary(name) {
   return { found: Boolean(preferred), bin: preferred || '' };
 }
 
-async function checkEnvironment() {
+let envProbeCache = null;
+let envProbeAt = 0;
+const ENV_PROBE_TTL_MS = 60_000;
+
+async function probeStaticEnv(force = false) {
+  if (!force && envProbeCache && Date.now() - envProbeAt < ENV_PROBE_TTL_MS) {
+    return envProbeCache;
+  }
   const nodeInfo = await resolveNodeBin();
-  const [clawInfo, claudeInfo, codexInfo, agyInfo, dockerRes, gwHealth, accounts] = await Promise.all([
+  const [clawInfo, claudeInfo, codexInfo, agyInfo, dockerRes] = await Promise.all([
     resolveOpenClawBin(nodeInfo.bin),
     detectBinary('claude'),
     detectBinary('codex'),
     detectBinary('agy'),
     runQuick('docker', ['info', '--format', '{{.NCPU}}']),
+  ]);
+  envProbeCache = { nodeInfo, clawInfo, claudeInfo, codexInfo, agyInfo, dockerRes };
+  envProbeAt = Date.now();
+  return envProbeCache;
+}
+
+async function checkEnvironment(force = false) {
+  const [{ nodeInfo, clawInfo, claudeInfo, codexInfo, agyInfo, dockerRes }, gwHealth, accounts] = await Promise.all([
+    probeStaticEnv(force),
     probeGatewayHealth(),
     loadHubAccounts(),
   ]);
